@@ -1,0 +1,1714 @@
+
+"""
+PROJECT: FPGA-Based Real-Time Protection System
+AUTHOR: Dishani Gupta Bhaya
+
+DESCRIPTION:
+Software simulation of an FPGA-inspired electrical
+protection system for high-reliability applications.
+
+FEATURES:
+1. Real-time sensor data simulation
+2. 12-bit ADC quantisation
+3. Digital noise filtering
+4. Parallel fault detection architecture
+5. Overvoltage protection
+6. Undervoltage protection
+7. Overcurrent protection
+8. Thermal protection
+9. Fault confirmation counters
+10. Emergency shutdown
+11. Fault latching and reset interlocking
+12. Latency analysis
+13. Performance evaluation
+14. Automated CSV and graph generation
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from pathlib import Path
+from collections import deque
+
+
+# ==========================================================
+# 1. SYSTEM CONFIGURATION
+# ==========================================================
+
+FPGA_CLOCK = 100_000_000
+SAMPLE_RATE = 100_000
+SIMULATION_TIME = 0.1
+
+DT = 1 / SAMPLE_RATE
+
+NORMAL_VOLTAGE = 48.0
+NORMAL_CURRENT = 10.0
+NORMAL_TEMPERATURE = 35.0
+
+VOLTAGE_MAX = 55.0
+VOLTAGE_MIN = 40.0
+CURRENT_MAX = 15.0
+TEMPERATURE_MAX = 75.0
+
+ADC_BITS = 12
+
+FILTER_WINDOW = 4
+FAULT_CONFIRMATION = 3
+
+FPGA_CYCLES = 4
+SEQUENTIAL_CYCLES = 12
+
+FPGA_DELAY = FPGA_CYCLES / FPGA_CLOCK
+SEQUENTIAL_DELAY = SEQUENTIAL_CYCLES / FPGA_CLOCK
+
+OUTPUT_DIR = Path("FPGA_Protection_Results")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+rng = np.random.default_rng(42)
+
+
+# ==========================================================
+# 2. GENERATE TIME VECTOR
+# ==========================================================
+
+N = int(round(SIMULATION_TIME * SAMPLE_RATE))
+
+time = np.arange(N) / SAMPLE_RATE
+
+time_ms = time * 1000
+
+
+# ==========================================================
+# 3. SENSOR DATA GENERATION
+# ==========================================================
+
+voltage = NORMAL_VOLTAGE + rng.normal(
+    0, 0.35, N
+)
+
+current = NORMAL_CURRENT + rng.normal(
+    0, 0.15, N
+)
+
+temperature = NORMAL_TEMPERATURE + rng.normal(
+    0, 0.25, N
+)
+
+actual_fault = np.full(
+    N, "Normal", dtype=object
+)
+
+
+# ==========================================================
+# 4. FAULT INJECTION
+# ==========================================================
+
+fault_schedule = [
+    {
+        "name": "Overvoltage",
+        "start": 0.010,
+        "end": 0.020
+    },
+    {
+        "name": "Overcurrent",
+        "start": 0.030,
+        "end": 0.040
+    },
+    {
+        "name": "Overheating",
+        "start": 0.050,
+        "end": 0.060
+    },
+    {
+        "name": "Undervoltage",
+        "start": 0.070,
+        "end": 0.080
+    }
+]
+
+for fault in fault_schedule:
+
+    name = fault["name"]
+
+    start_index = int(
+        round(fault["start"] * SAMPLE_RATE)
+    )
+
+    end_index = int(
+        round(fault["end"] * SAMPLE_RATE)
+    )
+
+    actual_fault[start_index:end_index] = name
+
+    if name == "Overvoltage":
+
+        voltage[start_index:end_index] += 15
+
+    elif name == "Overcurrent":
+
+        current[start_index:end_index] += 10
+
+    elif name == "Overheating":
+
+        temperature[start_index:end_index] += 50
+
+    elif name == "Undervoltage":
+
+        voltage[start_index:end_index] -= 15
+
+
+# ==========================================================
+# 5. TRANSIENT NOISE INJECTION
+# ==========================================================
+
+# Short disturbances should not trigger permanent shutdown.
+
+voltage[int(0.025 * SAMPLE_RATE)] = 65
+
+current[int(0.045 * SAMPLE_RATE)] = 20
+
+temperature[int(0.065 * SAMPLE_RATE)] = 90
+
+
+# ==========================================================
+# 6. ADC QUANTISATION
+# ==========================================================
+
+def adc_quantisation(signal, full_scale, bits=12):
+
+    levels = (2 ** bits) - 1
+
+    clipped_signal = np.clip(
+        signal, 0, full_scale
+    )
+
+    digital_value = np.round(
+        clipped_signal / full_scale * levels
+    )
+
+    reconstructed_signal = (
+        digital_value / levels
+    ) * full_scale
+
+    return reconstructed_signal
+
+
+voltage_adc = adc_quantisation(
+    voltage, 100, ADC_BITS
+)
+
+current_adc = adc_quantisation(
+    current, 50, ADC_BITS
+)
+
+temperature_adc = adc_quantisation(
+    temperature, 150, ADC_BITS
+)
+
+
+# ==========================================================
+# 7. DIGITAL MOVING AVERAGE FILTER
+# ==========================================================
+
+class DigitalFilter:
+
+    def __init__(self, window_size):
+
+        self.buffer = deque(
+            maxlen=window_size
+        )
+
+    def update(self, value):
+
+        self.buffer.append(value)
+
+        return sum(self.buffer) / len(self.buffer)
+
+
+voltage_filter = DigitalFilter(FILTER_WINDOW)
+
+current_filter = DigitalFilter(FILTER_WINDOW)
+
+temperature_filter = DigitalFilter(FILTER_WINDOW)
+
+
+# ==========================================================
+# 8. FPGA PROTECTION CONTROLLER
+# ==========================================================
+
+class FPGAProtectionSystem:
+
+    def __init__(self):
+
+        self.fault_names = [
+            "Overvoltage",
+            "Undervoltage",
+            "Overcurrent",
+            "Overheating"
+        ]
+
+        self.fault_counters = {
+            name: 0
+            for name in self.fault_names
+        }
+
+        self.trip_latched = False
+
+        self.latched_faults = set()
+
+        self.trip_count = 0
+
+        self.reset_count = 0
+
+        self.rejected_reset_count = 0
+
+    def parallel_comparators(
+        self, voltage, current, temperature
+    ):
+
+        # Represents independent FPGA comparator modules.
+
+        return {
+            "Overvoltage":
+                voltage > VOLTAGE_MAX,
+
+            "Undervoltage":
+                voltage < VOLTAGE_MIN,
+
+            "Overcurrent":
+                current > CURRENT_MAX,
+
+            "Overheating":
+                temperature > TEMPERATURE_MAX
+        }
+
+    def confirm_faults(self, conditions):
+
+        confirmed_faults = []
+
+        for name, active in conditions.items():
+
+            if active:
+
+                self.fault_counters[name] = min(
+                    self.fault_counters[name] + 1,
+                    FAULT_CONFIRMATION
+                )
+
+            else:
+
+                self.fault_counters[name] = 0
+
+            if (
+                self.fault_counters[name]
+                >= FAULT_CONFIRMATION
+            ):
+
+                confirmed_faults.append(name)
+
+        return confirmed_faults
+
+    def process(
+        self,
+        voltage,
+        current,
+        temperature,
+        reset_command=False,
+        raw_safe=True
+    ):
+
+        conditions = self.parallel_comparators(
+            voltage,
+            current,
+            temperature
+        )
+
+        confirmed_faults = self.confirm_faults(
+            conditions
+        )
+
+        reset_status = "None"
+
+        # Fault latching has priority over reset.
+
+        if confirmed_faults:
+
+            if not self.trip_latched:
+
+                self.trip_count += 1
+
+            self.trip_latched = True
+
+            self.latched_faults.update(
+                confirmed_faults
+            )
+
+        # Manual reset is allowed only when all
+        # raw and filtered measurements are safe.
+
+        if reset_command:
+
+            if (
+                not any(conditions.values())
+                and raw_safe
+            ):
+
+                if self.trip_latched:
+
+                    self.reset_count += 1
+
+                    self.trip_latched = False
+
+                    self.latched_faults.clear()
+
+                    for name in self.fault_counters:
+
+                        self.fault_counters[name] = 0
+
+                    reset_status = "Accepted"
+
+                else:
+
+                    reset_status = "Already safe"
+
+            else:
+
+                self.rejected_reset_count += 1
+
+                reset_status = "Rejected"
+
+        trip_signal = int(self.trip_latched)
+
+        equipment_enabled = 1 - trip_signal
+
+        active_fault = (
+            " + ".join(confirmed_faults)
+            if confirmed_faults
+            else "Normal"
+        )
+
+        latched_fault = (
+            " + ".join(sorted(self.latched_faults))
+            if self.latched_faults
+            else "Normal"
+        )
+
+        return {
+            "trip": trip_signal,
+
+            "equipment_enabled":
+                equipment_enabled,
+
+            "active_fault":
+                active_fault,
+
+            "latched_fault":
+                latched_fault,
+
+            "confirmed":
+                int(bool(confirmed_faults)),
+
+            "reset_status":
+                reset_status
+        }
+
+
+# ==========================================================
+# 9. INITIALISE SIMULATION
+# ==========================================================
+
+controller = FPGAProtectionSystem()
+
+filtered_voltage = np.zeros(N)
+
+filtered_current = np.zeros(N)
+
+filtered_temperature = np.zeros(N)
+
+trip_signal = np.zeros(N, dtype=int)
+
+equipment_enabled = np.ones(N, dtype=int)
+
+confirmed_signal = np.zeros(N, dtype=int)
+
+reset_signal = np.zeros(N, dtype=int)
+
+detected_fault = np.full(
+    N, "Normal", dtype=object
+)
+
+latched_fault = np.full(
+    N, "Normal", dtype=object
+)
+
+reset_status = np.full(
+    N, "None", dtype=object
+)
+
+event_log = []
+
+
+# ==========================================================
+# 10. RESET COMMAND SCHEDULE
+# ==========================================================
+
+reset_times = [
+    0.015,  # Unsafe reset test
+    0.022,  # Safe reset
+    0.042,
+    0.062,
+    0.082
+]
+
+reset_indices = {
+    int(round(t * SAMPLE_RATE))
+    for t in reset_times
+}
+
+
+# ==========================================================
+# 11. MAIN SIMULATION LOOP
+# ==========================================================
+
+print("=" * 65)
+
+print("FPGA-BASED REAL-TIME PROTECTION SYSTEM")
+
+print("=" * 65)
+
+print("\nStarting simulation...\n")
+
+for k in range(N):
+
+    # Simulated ADC samples enter digital filters.
+
+    filtered_voltage[k] = voltage_filter.update(
+        voltage_adc[k]
+    )
+
+    filtered_current[k] = current_filter.update(
+        current_adc[k]
+    )
+
+    filtered_temperature[k] = (
+        temperature_filter.update(
+            temperature_adc[k]
+        )
+    )
+
+    reset_command = k in reset_indices
+
+    reset_signal[k] = int(reset_command)
+
+    raw_safe = (
+        VOLTAGE_MIN <= voltage_adc[k] <= VOLTAGE_MAX
+        and current_adc[k] <= CURRENT_MAX
+        and temperature_adc[k] <= TEMPERATURE_MAX
+    )
+
+    # Execute protection logic.
+
+    result = controller.process(
+        filtered_voltage[k],
+        filtered_current[k],
+        filtered_temperature[k],
+        reset_command,
+        raw_safe
+    )
+
+    trip_signal[k] = result["trip"]
+
+    equipment_enabled[k] = (
+        result["equipment_enabled"]
+    )
+
+    confirmed_signal[k] = result["confirmed"]
+
+    detected_fault[k] = result["active_fault"]
+
+    latched_fault[k] = result["latched_fault"]
+
+    reset_status[k] = result["reset_status"]
+
+    previous_trip = (
+        trip_signal[k - 1]
+        if k > 0
+        else 0
+    )
+
+    event = None
+
+    # Detect rising edge of protection signal.
+
+    if trip_signal[k] == 1 and previous_trip == 0:
+
+        event = "PROTECTION TRIP"
+
+        print(
+            f"[{time_ms[k]:.3f} ms] "
+            f"TRIP: {latched_fault[k]}"
+        )
+
+    elif result["reset_status"] == "Accepted":
+
+        event = "SAFE RESET"
+
+        print(
+            f"[{time_ms[k]:.3f} ms] "
+            "Equipment re-enabled."
+        )
+
+    elif result["reset_status"] == "Rejected":
+
+        event = "RESET REJECTED"
+
+        print(
+            f"[{time_ms[k]:.3f} ms] "
+            "Unsafe reset blocked."
+        )
+
+    if event is not None:
+
+        event_log.append({
+            "Sample": k,
+
+            "Time_ms": time_ms[k],
+
+            "Event": event,
+
+            "Actual_Fault": actual_fault[k],
+
+            "Detected_Fault": detected_fault[k],
+
+            "Latched_Fault": latched_fault[k],
+
+            "Voltage_V": filtered_voltage[k],
+
+            "Current_A": filtered_current[k],
+
+            "Temperature_C":
+                filtered_temperature[k],
+
+            "Trip_Signal": trip_signal[k],
+
+            "Equipment_Enabled":
+                equipment_enabled[k]
+        })
+
+
+# ==========================================================
+# 12. FAULT DETECTION LATENCY ANALYSIS
+# ==========================================================
+
+latency_results = []
+
+for fault in fault_schedule:
+
+    name = fault["name"]
+
+    start = fault["start"]
+
+    end = fault["end"]
+
+    start_index = int(round(start * SAMPLE_RATE))
+
+    end_index = int(round(end * SAMPLE_RATE))
+
+    matching_indices = [
+        k for k in range(start_index, end_index)
+        if name in detected_fault[k].split(" + ")
+        and confirmed_signal[k] == 1
+    ]
+
+    if matching_indices:
+
+        detection_index = matching_indices[0]
+
+        detection_time = time[detection_index]
+
+        sampling_filter_delay = (
+            detection_index - start_index
+        ) / SAMPLE_RATE
+
+        fpga_latency = (
+            sampling_filter_delay + FPGA_DELAY
+        )
+
+        sequential_latency = (
+            sampling_filter_delay + SEQUENTIAL_DELAY
+        )
+
+        latency_results.append({
+            "Fault": name,
+
+            "Fault_Start_ms": start * 1000,
+
+            "Detection_Time_ms":
+                detection_time * 1000,
+
+            "Sampling_Filter_Delay_us":
+                sampling_filter_delay * 1e6,
+
+            "FPGA_Logic_Delay_ns":
+                FPGA_DELAY * 1e9,
+
+            "FPGA_Total_Latency_us":
+                fpga_latency * 1e6,
+
+            "Sequential_Total_Latency_us":
+                sequential_latency * 1e6,
+
+            "Status": "Detected"
+        })
+
+    else:
+
+        latency_results.append({
+            "Fault": name,
+
+            "Fault_Start_ms": start * 1000,
+
+            "Detection_Time_ms": np.nan,
+
+            "Sampling_Filter_Delay_us": np.nan,
+
+            "FPGA_Logic_Delay_ns":
+                FPGA_DELAY * 1e9,
+
+            "FPGA_Total_Latency_us": np.nan,
+
+            "Sequential_Total_Latency_us": np.nan,
+
+            "Status": "Missed"
+        })
+
+latency_df = pd.DataFrame(latency_results)
+
+
+# ==========================================================
+# 13. PERFORMANCE EVALUATION
+# ==========================================================
+
+actual_binary = (
+    actual_fault != "Normal"
+)
+
+predicted_binary = (
+    confirmed_signal == 1
+)
+
+TP = int(np.sum(
+    actual_binary & predicted_binary
+))
+
+TN = int(np.sum(
+    ~actual_binary & ~predicted_binary
+))
+
+FP = int(np.sum(
+    ~actual_binary & predicted_binary
+))
+
+FN = int(np.sum(
+    actual_binary & ~predicted_binary
+))
+
+accuracy = (TP + TN) / N
+
+precision = TP / max(TP + FP, 1)
+
+recall = TP / max(TP + FN, 1)
+
+specificity = TN / max(TN + FP, 1)
+
+f1_score = (
+    2 * precision * recall
+    / max(precision + recall, 1e-12)
+)
+
+false_positive_rate = FP / max(FP + TN, 1)
+
+detected_events = int(
+    np.sum(latency_df["Status"] == "Detected")
+)
+
+event_detection_rate = (
+    detected_events / len(fault_schedule)
+)
+
+false_trip_events = sum(
+    event["Event"] == "PROTECTION TRIP"
+    and event["Actual_Fault"] == "Normal"
+    for event in event_log
+)
+
+mean_latency = latency_df[
+    "FPGA_Total_Latency_us"
+].mean()
+
+maximum_latency = latency_df[
+    "FPGA_Total_Latency_us"
+].max()
+
+logic_delay_reduction = (
+    (SEQUENTIAL_DELAY - FPGA_DELAY)
+    / SEQUENTIAL_DELAY
+) * 100
+
+
+# ==========================================================
+# 14. MONTE CARLO RELIABILITY SIMULATION
+# ==========================================================
+
+def monte_carlo_simulation(trials=1000):
+
+    results = []
+
+    samples = 120
+
+    fault_start = 30
+
+    fault_end = 90
+
+    fault_types = [
+        "Overvoltage",
+        "Undervoltage",
+        "Overcurrent",
+        "Overheating"
+    ]
+
+    for trial in range(trials):
+
+        fault_type = rng.choice(fault_types)
+
+        noise_level = rng.uniform(0.1, 1.0)
+
+        v = NORMAL_VOLTAGE + rng.normal(
+            0, noise_level, samples
+        )
+
+        i = NORMAL_CURRENT + rng.normal(
+            0, noise_level * 0.4, samples
+        )
+
+        temp = NORMAL_TEMPERATURE + rng.normal(
+            0, noise_level, samples
+        )
+
+        if fault_type == "Overvoltage":
+
+            v[fault_start:fault_end] += (
+                rng.uniform(10, 20)
+            )
+
+        elif fault_type == "Undervoltage":
+
+            v[fault_start:fault_end] -= (
+                rng.uniform(11, 20)
+            )
+
+        elif fault_type == "Overcurrent":
+
+            i[fault_start:fault_end] += (
+                rng.uniform(7, 15)
+            )
+
+        elif fault_type == "Overheating":
+
+            temp[fault_start:fault_end] += (
+                rng.uniform(45, 60)
+            )
+
+        v = adc_quantisation(v, 100, ADC_BITS)
+
+        i = adc_quantisation(i, 50, ADC_BITS)
+
+        temp = adc_quantisation(
+            temp, 150, ADC_BITS
+        )
+
+        test_controller = FPGAProtectionSystem()
+
+        vf = DigitalFilter(FILTER_WINDOW)
+
+        cf = DigitalFilter(FILTER_WINDOW)
+
+        tf = DigitalFilter(FILTER_WINDOW)
+
+        detected = False
+
+        false_trip = False
+
+        detection_latency = np.nan
+
+        for k in range(samples):
+
+            result = test_controller.process(
+                vf.update(v[k]),
+                cf.update(i[k]),
+                tf.update(temp[k])
+            )
+
+            if result["trip"] == 1:
+
+                if k < fault_start:
+
+                    false_trip = True
+
+                elif (
+                    fault_start <= k < fault_end
+                    and not detected
+                    and fault_type in
+                    result["active_fault"].split(" + ")
+                ):
+
+                    detected = True
+
+                    detection_latency = (
+                        (k - fault_start)
+                        / SAMPLE_RATE
+                        + FPGA_DELAY
+                    ) * 1e6
+
+        results.append({
+            "Trial": trial + 1,
+
+            "Fault": fault_type,
+
+            "Noise_Level": noise_level,
+
+            "Detected": int(detected),
+
+            "False_Trip": int(false_trip),
+
+            "Latency_us": detection_latency
+        })
+
+    return pd.DataFrame(results)
+
+
+print("\nRunning Monte Carlo reliability analysis...")
+
+monte_carlo_df = monte_carlo_simulation(1000)
+
+mc_detection_rate = (
+    monte_carlo_df["Detected"].mean()
+)
+
+mc_false_trip_rate = (
+    monte_carlo_df["False_Trip"].mean()
+)
+
+mc_average_latency = (
+    monte_carlo_df["Latency_us"].mean()
+)
+
+
+# ==========================================================
+# 15. EXPORT SENSOR DATASET
+# ==========================================================
+
+dataset = pd.DataFrame({
+
+    "Time_ms": time_ms,
+
+    "Raw_Voltage_V": voltage,
+
+    "Raw_Current_A": current,
+
+    "Raw_Temperature_C": temperature,
+
+    "ADC_Voltage_V": voltage_adc,
+
+    "ADC_Current_A": current_adc,
+
+    "ADC_Temperature_C": temperature_adc,
+
+    "Filtered_Voltage_V": filtered_voltage,
+
+    "Filtered_Current_A": filtered_current,
+
+    "Filtered_Temperature_C":
+        filtered_temperature,
+
+    "Actual_Fault": actual_fault,
+
+    "Detected_Fault": detected_fault,
+
+    "Latched_Fault": latched_fault,
+
+    "Confirmed_Fault": confirmed_signal,
+
+    "Trip_Signal": trip_signal,
+
+    "Reset_Command": reset_signal,
+
+    "Reset_Status": reset_status,
+
+    "Equipment_Enabled": equipment_enabled
+})
+
+dataset.to_csv(
+    OUTPUT_DIR / "sensor_dataset.csv",
+    index=False
+)
+
+pd.DataFrame(event_log).to_csv(
+    OUTPUT_DIR / "fault_event_log.csv",
+    index=False
+)
+
+latency_df.to_csv(
+    OUTPUT_DIR / "latency_analysis.csv",
+    index=False
+)
+
+monte_carlo_df.to_csv(
+    OUTPUT_DIR / "monte_carlo_results.csv",
+    index=False
+)
+
+
+# ==========================================================
+# 16. EXPORT PERFORMANCE METRICS
+# ==========================================================
+
+metrics = {
+
+    "Total Samples": N,
+
+    "True Positives": TP,
+
+    "True Negatives": TN,
+
+    "False Positives": FP,
+
+    "False Negatives": FN,
+
+    "Accuracy (%)": accuracy * 100,
+
+    "Precision (%)": precision * 100,
+
+    "Recall (%)": recall * 100,
+
+    "Specificity (%)": specificity * 100,
+
+    "F1 Score": f1_score,
+
+    "False Positive Rate (%)":
+        false_positive_rate * 100,
+
+    "Event Detection Rate (%)":
+        event_detection_rate * 100,
+
+    "False Trip Events": false_trip_events,
+
+    "Protection Trips": controller.trip_count,
+
+    "Successful Resets": controller.reset_count,
+
+    "Rejected Resets":
+        controller.rejected_reset_count,
+
+    "Mean Detection Latency (us)": mean_latency,
+
+    "Maximum Detection Latency (us)":
+        maximum_latency,
+
+    "FPGA Logic Delay (ns)": FPGA_DELAY * 1e9,
+
+    "Sequential Logic Delay (ns)":
+        SEQUENTIAL_DELAY * 1e9,
+
+    "Logic Delay Reduction (%)":
+        logic_delay_reduction,
+
+    "Monte Carlo Detection Rate (%)":
+        mc_detection_rate * 100,
+
+    "Monte Carlo False Trip Rate (%)":
+        mc_false_trip_rate * 100,
+
+    "Monte Carlo Mean Latency (us)":
+        mc_average_latency
+}
+
+metrics_df = pd.DataFrame(
+    list(metrics.items()),
+    columns=["Metric", "Value"]
+)
+
+metrics_df.to_csv(
+    OUTPUT_DIR / "performance_metrics.csv",
+    index=False
+)
+
+
+# ==========================================================
+# 17. GRAPH CONFIGURATION
+# ==========================================================
+
+plt.rcParams.update({
+    "figure.figsize": (12, 5),
+    "font.size": 11,
+    "axes.titlesize": 15,
+    "axes.labelsize": 12,
+    "figure.dpi": 100
+})
+
+
+def save_graph(filename):
+
+    plt.tight_layout()
+
+    plt.savefig(
+        OUTPUT_DIR / filename,
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+
+# ==========================================================
+# 18. VOLTAGE PROTECTION GRAPH
+# ==========================================================
+
+plt.figure()
+
+plt.plot(
+    time_ms,
+    voltage,
+    alpha=0.35,
+    label="Raw voltage"
+)
+
+plt.plot(
+    time_ms,
+    filtered_voltage,
+    linewidth=1.8,
+    label="Filtered voltage"
+)
+
+plt.axhline(
+    VOLTAGE_MAX,
+    linestyle="--",
+    label="Overvoltage threshold"
+)
+
+plt.axhline(
+    VOLTAGE_MIN,
+    linestyle="--",
+    label="Undervoltage threshold"
+)
+
+plt.title("Voltage Protection Analysis")
+
+plt.xlabel("Time (ms)")
+
+plt.ylabel("Voltage (V)")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+save_graph("01_voltage_protection.png")
+
+
+# ==========================================================
+# 19. CURRENT PROTECTION GRAPH
+# ==========================================================
+
+plt.figure()
+
+plt.plot(
+    time_ms,
+    current,
+    alpha=0.35,
+    label="Raw current"
+)
+
+plt.plot(
+    time_ms,
+    filtered_current,
+    linewidth=1.8,
+    label="Filtered current"
+)
+
+plt.axhline(
+    CURRENT_MAX,
+    linestyle="--",
+    label="Overcurrent threshold"
+)
+
+plt.title("Overcurrent Protection Analysis")
+
+plt.xlabel("Time (ms)")
+
+plt.ylabel("Current (A)")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+save_graph("02_current_protection.png")
+
+
+# ==========================================================
+# 20. TEMPERATURE PROTECTION GRAPH
+# ==========================================================
+
+plt.figure()
+
+plt.plot(
+    time_ms,
+    temperature,
+    alpha=0.35,
+    label="Raw temperature"
+)
+
+plt.plot(
+    time_ms,
+    filtered_temperature,
+    linewidth=1.8,
+    label="Filtered temperature"
+)
+
+plt.axhline(
+    TEMPERATURE_MAX,
+    linestyle="--",
+    label="Thermal protection threshold"
+)
+
+plt.title("Thermal Protection Analysis")
+
+plt.xlabel("Time (ms)")
+
+plt.ylabel("Temperature (Celsius)")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+save_graph("03_thermal_protection.png")
+
+
+# ==========================================================
+# 21. TRIP SIGNAL GRAPH
+# ==========================================================
+
+plt.figure()
+
+plt.step(
+    time_ms,
+    trip_signal,
+    where="post",
+    linewidth=2,
+    label="Protection trip"
+)
+
+plt.step(
+    time_ms,
+    equipment_enabled,
+    where="post",
+    alpha=0.7,
+    label="Equipment enabled"
+)
+
+plt.title("FPGA Emergency Shutdown and Fault Latching")
+
+plt.xlabel("Time (ms)")
+
+plt.ylabel("Digital logic state")
+
+plt.yticks([0, 1])
+
+plt.ylim(-0.1, 1.2)
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+save_graph("04_emergency_shutdown.png")
+
+
+# ==========================================================
+# 22. ACTUAL VS DETECTED FAULT GRAPH
+# ==========================================================
+
+plt.figure()
+
+plt.step(
+    time_ms,
+    actual_binary.astype(int),
+    where="post",
+    label="Actual fault"
+)
+
+plt.step(
+    time_ms,
+    confirmed_signal,
+    where="post",
+    linestyle="--",
+    label="Detected fault"
+)
+
+plt.title("Actual Fault vs Detected Fault")
+
+plt.xlabel("Time (ms)")
+
+plt.ylabel("Fault state")
+
+plt.yticks([0, 1])
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+save_graph("05_fault_detection.png")
+
+
+# ==========================================================
+# 23. DETECTION LATENCY COMPARISON
+# ==========================================================
+
+plt.figure(figsize=(10, 5))
+
+x = np.arange(len(latency_df))
+
+width = 0.35
+
+plt.bar(
+    x - width / 2,
+    latency_df["FPGA_Total_Latency_us"],
+    width,
+    label="FPGA model"
+)
+
+plt.bar(
+    x + width / 2,
+    latency_df["Sequential_Total_Latency_us"],
+    width,
+    label="Sequential model"
+)
+
+plt.xticks(
+    x,
+    latency_df["Fault"],
+    rotation=15
+)
+
+plt.ylabel("Detection latency (microseconds)")
+
+plt.title("Fault Detection Latency Comparison")
+
+plt.legend()
+
+plt.grid(axis="y", alpha=0.3)
+
+save_graph("06_latency_comparison.png")
+
+
+# ==========================================================
+# 24. PROCESSING DELAY COMPARISON
+# ==========================================================
+
+plt.figure(figsize=(8, 5))
+
+processing_names = [
+    "Parallel FPGA Model",
+    "Sequential Model"
+]
+
+processing_delays = [
+    FPGA_DELAY * 1e9,
+    SEQUENTIAL_DELAY * 1e9
+]
+
+bars = plt.bar(
+    processing_names,
+    processing_delays
+)
+
+for bar, value in zip(bars, processing_delays):
+
+    plt.text(
+        bar.get_x() + bar.get_width() / 2,
+        value + 2,
+        f"{value:.1f} ns",
+        ha="center"
+    )
+
+plt.title("Assumed Digital Processing Delay")
+
+plt.ylabel("Processing delay (ns)")
+
+plt.ylim(0, max(processing_delays) * 1.2)
+
+plt.grid(axis="y", alpha=0.3)
+
+save_graph("07_processing_delay.png")
+
+
+# ==========================================================
+# 25. CONFUSION MATRIX
+# ==========================================================
+
+confusion_matrix = np.array([
+    [TN, FP],
+    [FN, TP]
+])
+
+plt.figure(figsize=(6, 5))
+
+plt.imshow(
+    confusion_matrix,
+    cmap="Blues"
+)
+
+for row in range(2):
+
+    for col in range(2):
+
+        value = confusion_matrix[row, col]
+
+        plt.text(
+            col,
+            row,
+            str(value),
+            ha="center",
+            va="center",
+            fontsize=14,
+            color=(
+                "white"
+                if value > confusion_matrix.max() / 2
+                else "black"
+            )
+        )
+
+plt.xticks(
+    [0, 1],
+    ["Normal", "Fault"]
+)
+
+plt.yticks(
+    [0, 1],
+    ["Normal", "Fault"]
+)
+
+plt.xlabel("Predicted class")
+
+plt.ylabel("Actual class")
+
+plt.title("Fault Detection Confusion Matrix")
+
+plt.colorbar()
+
+save_graph("08_confusion_matrix.png")
+
+
+# ==========================================================
+# 26. PERFORMANCE METRICS GRAPH
+# ==========================================================
+
+plt.figure(figsize=(10, 5))
+
+metric_names = [
+    "Accuracy",
+    "Precision",
+    "Recall",
+    "Specificity",
+    "F1 Score"
+]
+
+metric_values = [
+    accuracy * 100,
+    precision * 100,
+    recall * 100,
+    specificity * 100,
+    f1_score * 100
+]
+
+bars = plt.bar(
+    metric_names,
+    metric_values
+)
+
+for bar, value in zip(bars, metric_values):
+
+    plt.text(
+        bar.get_x() + bar.get_width() / 2,
+        value + 0.5,
+        f"{value:.2f}%",
+        ha="center"
+    )
+
+plt.ylim(0, 110)
+
+plt.ylabel("Performance (%)")
+
+plt.title("Protection System Performance Metrics")
+
+plt.grid(axis="y", alpha=0.3)
+
+save_graph("09_performance_metrics.png")
+
+
+# ==========================================================
+# 27. MONTE CARLO LATENCY DISTRIBUTION
+# ==========================================================
+
+plt.figure(figsize=(10, 5))
+
+valid_latency = monte_carlo_df[
+    "Latency_us"
+].dropna()
+
+if not valid_latency.empty:
+
+    plt.hist(
+        valid_latency,
+        bins=20,
+        edgecolor="black",
+        alpha=0.75
+    )
+
+    plt.axvline(
+        valid_latency.mean(),
+        linestyle="--",
+        linewidth=2,
+        label=(
+            f"Mean: "
+            f"{valid_latency.mean():.2f} us"
+        )
+    )
+
+    plt.legend()
+
+plt.title(
+    "Monte Carlo Fault Detection Latency Distribution"
+)
+
+plt.xlabel("Detection latency (microseconds)")
+
+plt.ylabel("Number of trials")
+
+plt.grid(alpha=0.3)
+
+save_graph("10_monte_carlo_latency.png")
+
+
+# ==========================================================
+# 28. MONTE CARLO NOISE ANALYSIS
+# ==========================================================
+
+plt.figure(figsize=(10, 5))
+
+for fault_type in monte_carlo_df["Fault"].unique():
+
+    subset = monte_carlo_df[
+        monte_carlo_df["Fault"] == fault_type
+    ]
+
+    plt.scatter(
+        subset["Noise_Level"],
+        subset["Latency_us"],
+        alpha=0.45,
+        s=15,
+        label=fault_type
+    )
+
+plt.title("Effect of Sensor Noise on Detection Latency")
+
+plt.xlabel("Noise standard deviation parameter")
+
+plt.ylabel("Detection latency (microseconds)")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+save_graph("11_noise_robustness.png")
+
+
+# ==========================================================
+# 29. MONTE CARLO FAULT DETECTION RATE
+# ==========================================================
+
+plt.figure(figsize=(10, 5))
+
+fault_detection_rates = (
+    monte_carlo_df.groupby("Fault")["Detected"]
+    .mean() * 100
+)
+
+bars = plt.bar(
+    fault_detection_rates.index,
+    fault_detection_rates.values
+)
+
+for bar, value in zip(
+    bars, fault_detection_rates.values
+):
+
+    plt.text(
+        bar.get_x() + bar.get_width() / 2,
+        value + 0.5,
+        f"{value:.2f}%",
+        ha="center"
+    )
+
+plt.title("Monte Carlo Fault Detection Reliability")
+
+plt.ylabel("Detection rate (%)")
+
+plt.ylim(0, 110)
+
+plt.grid(axis="y", alpha=0.3)
+
+save_graph("12_monte_carlo_reliability.png")
+
+
+# ==========================================================
+# 30. TRANSIENT NOISE REJECTION GRAPH
+# ==========================================================
+
+plt.figure(figsize=(10, 5))
+
+mask = (
+    (time_ms >= 24.9)
+    & (time_ms <= 25.1)
+)
+
+plt.plot(
+    time_ms[mask],
+    voltage[mask],
+    marker="o",
+    label="Raw voltage"
+)
+
+plt.plot(
+    time_ms[mask],
+    filtered_voltage[mask],
+    marker="s",
+    label="Filtered voltage"
+)
+
+plt.axhline(
+    VOLTAGE_MAX,
+    linestyle="--",
+    label="Protection threshold"
+)
+
+plt.title("Transient Disturbance Rejection")
+
+plt.xlabel("Time (ms)")
+
+plt.ylabel("Voltage (V)")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+save_graph("13_transient_noise_rejection.png")
+
+
+# ==========================================================
+# 31. GENERATE FINAL TEXT REPORT
+# ==========================================================
+
+report_lines = [
+
+    "=" * 65,
+
+    "FPGA-BASED REAL-TIME PROTECTION SYSTEM",
+
+    "SIMULATION PERFORMANCE REPORT",
+
+    "=" * 65,
+
+    "",
+
+    f"FPGA Clock: {FPGA_CLOCK / 1e6:.0f} MHz",
+
+    f"Sampling Frequency: {SAMPLE_RATE} Hz",
+
+    f"ADC Resolution: {ADC_BITS} bits",
+
+    f"Simulation Duration: {SIMULATION_TIME} seconds",
+
+    f"Filter Window: {FILTER_WINDOW} samples",
+
+    f"Fault Confirmation: {FAULT_CONFIRMATION} samples",
+
+    "",
+
+    "PERFORMANCE METRICS",
+
+    "-" * 65
+]
+
+for name, value in metrics.items():
+
+    report_lines.append(
+        f"{name}: {value:.4f}"
+    )
+
+report_lines.extend([
+
+    "",
+
+    "FAULT DETECTION ANALYSIS",
+
+    "-" * 65,
+
+    latency_df.to_string(index=False),
+
+    "",
+
+    "LIMITATIONS",
+
+    "-" * 65,
+
+    "This is a software simulation of FPGA-inspired logic.",
+
+    "Processing cycle counts are theoretical assumptions.",
+
+    "Sensor measurements are synthetically generated.",
+
+    "Monte Carlo results apply only to the simulated model.",
+
+    "No physical FPGA timing measurements were performed.",
+
+    "Equipment shutdown is represented by a digital signal.",
+
+    "",
+
+    "=" * 65
+])
+
+report = "\n".join(report_lines)
+
+with open(
+    OUTPUT_DIR / "simulation_report.txt",
+    "w",
+    encoding="utf-8"
+) as file:
+
+    file.write(report)
+
+
+# ==========================================================
+# 32. DISPLAY FINAL RESULTS
+# ==========================================================
+
+print("\n")
+
+print(report)
+
+print("\nAll output files saved in:")
+
+print(OUTPUT_DIR.resolve())
+
+print("\nSimulation completed successfully.")
+
+plt.show()
